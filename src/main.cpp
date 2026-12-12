@@ -64,9 +64,47 @@ static arc::Future<file::PickResult> promptExportLevel(L* level) {
     }
     return file::pick(file::PickMode::SaveFile, opts);
 }
+// The location from the file picker is often outside the app's sandbox on iOS and can't be written to
+// ("PermissionDenied"). In that case export into the mod's own save folder instead, which is visible
+// in the Files app, and update `path` to where the file really went.
+static bool s_exportUsedFallback = false;
 
 template <class L>
-static std::optional<std::string> exportOne(L* level, asp::fs::Path const& path) {
+static std::optional<std::string> exportOne(L* level, asp::fs::Path& path) {
+    auto err = exportToPath(level, path);
+    if (!err) return err;
+    if (err->find("PermissionDenied") == std::string::npos &&
+        err->find("not permitted") == std::string::npos) {
+        return err;
+    }
+
+    std::string name;
+    std::string ext;
+    if constexpr (std::is_same_v<L, GJLevelList>) {
+        name = std::string(level->m_listName);
+        ext = ".gmdl";
+    }
+    else {
+        name = std::string(level->m_levelName);
+        ext = ".gmd";
+    }
+    for (auto& c : name) {
+        if (std::string_view("\\/:*?\"<>|").find(c) != std::string_view::npos) c = '_';
+    }
+    if (name.empty()) name = "level";
+
+    auto dir = Mod::get()->getSaveDir() / "exports";
+    (void)asp::fs::createDirAll(dir);
+    asp::fs::Path fallback = dir / (name + ext);
+
+    auto err2 = exportToPath(level, fallback);
+    if (err2) return err; // report the original error
+    path = fallback;
+    s_exportUsedFallback = true;
+    return std::nullopt;
+}
+template <class L>
+static std::optional<std::string> exportToPath(L* level, asp::fs::Path const& path) {
     std::optional<std::string> err;
     if constexpr (std::is_same_v<L, GJLevelList>) {
         err = withGmdPath(path, [&](auto const& p) -> decltype(gmd::exportListAsGmd(level, p)) {
@@ -86,14 +124,21 @@ static void onExportFilePick(L* level, file::PickResult result) {
     if (result.isOk()) {
         auto path = std::move(result).unwrap();
         if (!path) return;
+        s_exportUsedFallback = false;
         auto err = exportOne(level, *path);
         if (!err) {
+            std::string message = std::is_same_v<L, GJLevelList> ?
+                "Succesfully exported list" :
+                "Succesfully exported level";
+            if (s_exportUsedFallback) {
+                message += fmt::format(
+                    "\n\nThe location you picked can't be written to, so the file was saved here instead:\n{}",
+                    std::string(path->string())
+                );
+            }
             createQuickPopup(
                 "Exported",
-                (std::is_same_v<L, GJLevelList> ?
-                    "Succesfully exported list" :
-                    "Succesfully exported level"
-                ),
+                message,
                 "OK", "Open File",
                 [path](auto, bool btn2) {
                     if (btn2) file::openFolder(*path);
@@ -124,10 +169,12 @@ static void exportMany(std::vector<L*> levels, file::PickResult result) {
         for (auto level : levels) {
             std::optional<std::string> err;
             if constexpr (std::is_same_v<L, GJLevelList>) {
-                err = exportOne(level, path / (std::string(level->m_listName) + ".gmdl"));
+                asp::fs::Path target = path / (std::string(level->m_listName) + ".gmdl");
+                err = exportOne(level, target);
             }
             else {
-                err = exportOne(level, path / (std::string(level->m_levelName) + ".gmd"));
+                asp::fs::Path target = path / (std::string(level->m_levelName) + ".gmd");
+                err = exportOne(level, target);
             }
             if (err) errs.push_back(*err);
         }
