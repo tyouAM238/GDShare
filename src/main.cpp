@@ -48,7 +48,8 @@ static auto withGmdPath(asp::fs::Path const& path, F&& call) {
         return call(path);
     }
     else {
-        return call(path.toStdPath());
+        // toStdPath() returns a Result<std::filesystem::path>; the GMD API wants the plain path
+        return call(path.toStdPath().unwrapOrDefault());
     }
 }
 
